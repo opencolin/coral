@@ -62,6 +62,19 @@ impl CredentialStore {
         Ok(result)
     }
 
+    pub(crate) fn credential_refresh_lock(
+        &self,
+        workspace_name: &WorkspaceName,
+        credential_set_id: &CredentialSetId,
+    ) -> Result<FileLock, AppError> {
+        let source_name = credential_set_id.source_name()?;
+        let path = self
+            .layout
+            .credential_refresh_lock_file(workspace_name, &source_name);
+        tracing::trace!(%credential_set_id, "locking credential refresh");
+        FileLock::exclusive(&path).map_err(Into::into)
+    }
+
     pub(crate) fn read_material(
         &self,
         workspace_name: &WorkspaceName,

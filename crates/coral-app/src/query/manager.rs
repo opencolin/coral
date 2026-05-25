@@ -34,7 +34,7 @@ pub(crate) struct ValidatedSource {
     pub(crate) report: SourceValidationReport,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum CredentialLoadPolicy {
     StoredOnly,
     RefreshProvider,
@@ -190,6 +190,11 @@ impl QueryManager {
             {
                 Ok((query_source, _version)) => query_sources.push(query_source),
                 Err(error) => {
+                    if credential_load_policy == CredentialLoadPolicy::RefreshProvider
+                        && matches!(error, AppError::CredentialRefresh(_))
+                    {
+                        return Err(error);
+                    }
                     tracing::warn!(
                         source = %source.name,
                         detail = %error,
@@ -370,6 +375,7 @@ fn app_error_type(error: &AppError) -> &'static str {
         AppError::SourceNotFound(_) => "SOURCE_NOT_FOUND",
         AppError::InvalidInput(_) => "INVALID_INPUT",
         AppError::FailedPrecondition(_) => "FAILED_PRECONDITION",
+        AppError::CredentialRefresh(_) => "CREDENTIAL_REFRESH",
         AppError::Io(_) => "IO",
         AppError::Yaml(_) => "YAML",
         AppError::TomlDecode(_) => "TOML_DECODE",
