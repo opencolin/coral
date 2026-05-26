@@ -8,19 +8,11 @@ use rmcp::{
 use serde_json::{Map, Value, json};
 
 use super::search::search_output_schema;
-use super::{Pagination, parse_pagination, parse_pagination_with_limits};
+use super::{Pagination, parse_pagination};
 
 pub(crate) struct ListCatalogArguments {
     pub(crate) schema: Option<String>,
     pub(crate) kind: Option<CatalogToolKind>,
-    pub(crate) pagination: Pagination,
-}
-
-pub(crate) struct SearchCatalogArguments {
-    pub(crate) pattern: String,
-    pub(crate) schema: Option<String>,
-    pub(crate) kind: Option<CatalogToolKind>,
-    pub(crate) ignore_case: bool,
     pub(crate) pagination: Pagination,
 }
 
@@ -145,68 +137,6 @@ pub(crate) fn search_tool(visible_table_count: usize, visible_function_count: us
     .with_raw_output_schema(search_output_schema())
     .with_annotations(
         ToolAnnotations::with_title("Search")
-            .read_only(true)
-            .destructive(false)
-            .idempotent(true)
-            .open_world(false),
-    )
-}
-
-pub(crate) fn search_catalog_tool(
-    visible_table_count: usize,
-    visible_function_count: usize,
-) -> Tool {
-    Tool::new(
-        "search_catalog",
-        search_catalog_description(visible_table_count, visible_function_count),
-        json_object_schema(&json!({
-            "type": "object",
-            "required": ["pattern"],
-            "properties": {
-                "pattern": {
-                    "type": "string",
-                    "description": "Rust regex pattern to match database catalog metadata."
-                },
-                "schema": {
-                    "type": "string",
-                    "description": "Optional exact SQL schema name to search."
-                },
-                "kind": {
-                    "description": "Optional item kind to search. Omit or pass null to search all catalog items.",
-                    "anyOf": [
-                        {
-                            "type": "string",
-                            "enum": ["table", "table_function"]
-                        },
-                        {
-                            "type": "null"
-                        }
-                    ]
-                },
-                "ignore_case": {
-                    "type": "boolean",
-                    "description": "Whether regex matching is case-insensitive. Defaults to true."
-                },
-                "limit": {
-                    "type": "integer",
-                    "description": "Maximum catalog items to return, from 1 to 100. Defaults to 20.",
-                    "minimum": 1,
-                    "maximum": 100,
-                    "default": 20
-                },
-                "offset": {
-                    "type": "integer",
-                    "description": "Number of matching catalog items to skip. Defaults to 0.",
-                    "minimum": 0,
-                    "maximum": u32::MAX,
-                    "default": 0
-                }
-            }
-        })),
-    )
-    .with_raw_output_schema(search_catalog_output_schema())
-    .with_annotations(
-        ToolAnnotations::with_title("Search Catalog")
             .read_only(true)
             .destructive(false)
             .idempotent(true)
@@ -354,18 +284,6 @@ pub(crate) fn list_catalog_arguments(
     })
 }
 
-pub(crate) fn search_catalog_arguments(
-    arguments: Option<&Map<String, Value>>,
-) -> Result<SearchCatalogArguments, ErrorData> {
-    Ok(SearchCatalogArguments {
-        pattern: required_string_argument(arguments, "pattern")?,
-        schema: optional_string_argument(arguments, "schema")?,
-        kind: optional_catalog_kind_argument(arguments)?,
-        ignore_case: optional_bool_argument(arguments, "ignore_case", true)?,
-        pagination: parse_pagination_with_limits(arguments, 20, 100)?,
-    })
-}
-
 pub(crate) fn search_arguments(
     arguments: Option<&Map<String, Value>>,
 ) -> Result<SearchArguments, ErrorData> {
@@ -429,12 +347,6 @@ fn sql_tool_description(_sources: &[Source], visible_table_count: usize) -> Stri
             "Execute read-only SQL against the Coral database. {visible_table_count} table(s) are currently visible. Use JOIN, CROSS JOIN, CTEs, subqueries, and aggregates to combine tables in one statement."
         )
     }
-}
-
-fn search_catalog_description(visible_table_count: usize, visible_function_count: usize) -> String {
-    format!(
-        "Search database catalog metadata with a Rust regex. {visible_table_count} table(s) and {visible_function_count} table function(s) are currently visible."
-    )
 }
 
 fn list_catalog_output_schema() -> Arc<Map<String, Value>> {
@@ -563,78 +475,6 @@ fn catalog_table_function_item_output_schema() -> Value {
     })
 }
 
-fn search_catalog_output_schema() -> Arc<Map<String, Value>> {
-    json_object_schema(&json!({
-        "type": "object",
-        "required": ["items", "total", "limit", "offset", "has_more"],
-        "additionalProperties": false,
-        "properties": {
-            "items": {
-                "type": "array",
-                "items": {
-                    "oneOf": [
-                        catalog_search_item_output_schema(catalog_table_item_output_schema()),
-                        catalog_search_item_output_schema(catalog_table_function_item_output_schema())
-                    ]
-                }
-            },
-            "total": {
-                "type": "integer",
-                "minimum": 0
-            },
-            "limit": {
-                "type": "integer",
-                "minimum": 1
-            },
-            "offset": {
-                "type": "integer",
-                "minimum": 0
-            },
-            "has_more": { "type": "boolean" },
-            "next_offset": {
-                "type": "integer",
-                "minimum": 0
-            }
-        }
-    }))
-}
-
-fn catalog_search_item_output_schema(mut schema: Value) -> Value {
-    let object = schema
-        .as_object_mut()
-        .expect("catalog item schema is an object");
-    object
-        .get_mut("required")
-        .and_then(Value::as_array_mut)
-        .expect("catalog item schema has required array")
-        .push(json!("matched_fields"));
-    object
-        .get_mut("properties")
-        .and_then(Value::as_object_mut)
-        .expect("catalog item schema has properties object")
-        .insert(
-            "matched_fields".to_string(),
-            json!({
-                "type": "array",
-                "items": {
-                    "type": "string",
-                    "enum": [
-                        "schema_name",
-                        "table_name",
-                        "function_name",
-                        "name",
-                        "description",
-                        "guide",
-                        "required_filters",
-                        "arguments",
-                        "result_columns"
-                    ]
-                }
-            }),
-        );
-    schema
-}
-
 fn list_columns_output_schema() -> Arc<Map<String, Value>> {
     json_object_schema(&json!({
         "type": "object",
@@ -747,7 +587,7 @@ fn missing_table_output_schema() -> Value {
                     "properties": {
                         "tool": {
                             "type": "string",
-                            "enum": ["search_catalog", "list_catalog"]
+                            "enum": ["list_catalog"]
                         },
                         "arguments": { "type": "object" }
                     }
@@ -843,7 +683,7 @@ fn json_object_schema(value: &Value) -> Arc<Map<String, Value>> {
 mod tests {
     use serde_json::{Map, Value};
 
-    use super::{list_catalog_arguments, search_catalog_arguments};
+    use super::list_catalog_arguments;
 
     #[test]
     fn catalog_kind_argument_accepts_null_as_all_kinds() {
@@ -851,9 +691,5 @@ mod tests {
         arguments.insert("kind".to_string(), Value::Null);
         let list = list_catalog_arguments(Some(&arguments)).expect("list arguments");
         assert_eq!(list.kind, None);
-
-        arguments.insert("pattern".to_string(), Value::String("issue".to_string()));
-        let search = search_catalog_arguments(Some(&arguments)).expect("search arguments");
-        assert_eq!(search.kind, None);
     }
 }
