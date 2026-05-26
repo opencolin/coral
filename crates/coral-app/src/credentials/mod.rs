@@ -65,6 +65,13 @@ pub(crate) struct CredentialManager {
     oauth_credential_service: OAuthCredentialService,
 }
 
+pub(crate) struct CredentialMaterialTransaction<'a> {
+    manager: &'a CredentialManager,
+    workspace_name: WorkspaceName,
+    credential_set_id: CredentialSetId,
+    _refresh_file_lock: FileLock,
+}
+
 impl CredentialManager {
     pub(crate) fn new(store: CredentialStore) -> Self {
         Self {
@@ -80,42 +87,24 @@ impl CredentialManager {
         credential_set_id: &CredentialSetId,
         secrets: &BTreeMap<String, String>,
     ) -> Result<Vec<String>, AppError> {
-        let _refresh_file_lock = self
-            .store
-            .credential_refresh_lock(workspace_name, credential_set_id)?;
-        self.store
-            .replace_material(workspace_name, credential_set_id, secrets)?;
-        Ok(visible_material_keys(secrets))
+        self.material_transaction(workspace_name, credential_set_id)?
+            .replace_material(secrets)
     }
 
-    pub(crate) fn update_material_or_empty_on_parse<F>(
+    pub(crate) fn material_transaction(
         &self,
         workspace_name: &WorkspaceName,
         credential_set_id: &CredentialSetId,
-        update: F,
-    ) -> Result<Vec<String>, AppError>
-    where
-        F: Fn(BTreeMap<String, String>) -> Result<BTreeMap<String, String>, AppError>,
-    {
-        let _refresh_file_lock = self
+    ) -> Result<CredentialMaterialTransaction<'_>, AppError> {
+        let refresh_file_lock = self
             .store
             .credential_refresh_lock(workspace_name, credential_set_id)?;
-        self.store
-            .update_material(workspace_name, credential_set_id, |material| {
-                let updated = update(material)?;
-                let visible_keys = visible_material_keys(&updated);
-                Ok((updated, visible_keys))
-            })
-            .or_else(|error| match error {
-                AppError::Credentials(CredentialsError::Parse(_)) => {
-                    let updated = update(BTreeMap::new())?;
-                    let visible_keys = visible_material_keys(&updated);
-                    self.store
-                        .replace_material(workspace_name, credential_set_id, &updated)?;
-                    Ok(visible_keys)
-                }
-                other => Err(other),
-            })
+        Ok(CredentialMaterialTransaction {
+            manager: self,
+            workspace_name: workspace_name.clone(),
+            credential_set_id: credential_set_id.clone(),
+            _refresh_file_lock: refresh_file_lock,
+        })
     }
 
     pub(crate) fn read_material(
@@ -151,40 +140,6 @@ impl CredentialManager {
         .await
         .map_err(credential_refresh_error)?;
         Ok(material)
-    }
-
-    pub(crate) fn snapshot_material(
-        &self,
-        workspace_name: &WorkspaceName,
-        credential_set_id: &CredentialSetId,
-    ) -> Result<CredentialMaterialSnapshot, AppError> {
-        self.store
-            .snapshot_material(workspace_name, credential_set_id)
-    }
-
-    pub(crate) fn restore_material(
-        &self,
-        workspace_name: &WorkspaceName,
-        credential_set_id: &CredentialSetId,
-        snapshot: &CredentialMaterialSnapshot,
-    ) -> Result<(), AppError> {
-        let _refresh_file_lock = self
-            .store
-            .credential_refresh_lock(workspace_name, credential_set_id)?;
-        self.store
-            .restore_material(workspace_name, credential_set_id, snapshot)
-    }
-
-    pub(crate) fn remove_material(
-        &self,
-        workspace_name: &WorkspaceName,
-        credential_set_id: &CredentialSetId,
-    ) -> Result<(), AppError> {
-        let _refresh_file_lock = self
-            .store
-            .credential_refresh_lock(workspace_name, credential_set_id)?;
-        self.store
-            .remove_material(workspace_name, credential_set_id)
     }
 
     async fn refresh_and_persist_oauth_material(
@@ -271,6 +226,71 @@ impl CredentialManager {
             store.credential_refresh_lock(&workspace_name, &credential_set_id)
         })
         .await?
+    }
+}
+
+impl CredentialMaterialTransaction<'_> {
+    #[cfg(test)]
+    pub(crate) fn replace_material(
+        &self,
+        secrets: &BTreeMap<String, String>,
+    ) -> Result<Vec<String>, AppError> {
+        self.manager.store.replace_material(
+            &self.workspace_name,
+            &self.credential_set_id,
+            secrets,
+        )?;
+        Ok(visible_material_keys(secrets))
+    }
+
+    pub(crate) fn update_material_or_empty_on_parse<F>(
+        &self,
+        update: F,
+    ) -> Result<Vec<String>, AppError>
+    where
+        F: Fn(BTreeMap<String, String>) -> Result<BTreeMap<String, String>, AppError>,
+    {
+        self.manager
+            .store
+            .update_material(&self.workspace_name, &self.credential_set_id, |material| {
+                let updated = update(material)?;
+                let visible_keys = visible_material_keys(&updated);
+                Ok((updated, visible_keys))
+            })
+            .or_else(|error| match error {
+                AppError::Credentials(CredentialsError::Parse(_)) => {
+                    let updated = update(BTreeMap::new())?;
+                    let visible_keys = visible_material_keys(&updated);
+                    self.manager.store.replace_material(
+                        &self.workspace_name,
+                        &self.credential_set_id,
+                        &updated,
+                    )?;
+                    Ok(visible_keys)
+                }
+                other => Err(other),
+            })
+    }
+
+    pub(crate) fn snapshot_material(&self) -> Result<CredentialMaterialSnapshot, AppError> {
+        self.manager
+            .store
+            .snapshot_material(&self.workspace_name, &self.credential_set_id)
+    }
+
+    pub(crate) fn restore_material(
+        &self,
+        snapshot: &CredentialMaterialSnapshot,
+    ) -> Result<(), AppError> {
+        self.manager
+            .store
+            .restore_material(&self.workspace_name, &self.credential_set_id, snapshot)
+    }
+
+    pub(crate) fn remove_material(&self) -> Result<(), AppError> {
+        self.manager
+            .store
+            .remove_material(&self.workspace_name, &self.credential_set_id)
     }
 }
 

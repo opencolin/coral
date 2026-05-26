@@ -8,8 +8,8 @@ use crate::credentials::oauth::{
     material_key_belongs_to_input,
 };
 use crate::credentials::{
-    CORAL_INTERNAL_KEY_PREFIX, CredentialManager, CredentialMaterialSnapshot, CredentialSetId,
-    CredentialsError,
+    CORAL_INTERNAL_KEY_PREFIX, CredentialManager, CredentialMaterialSnapshot,
+    CredentialMaterialTransaction, CredentialSetId, CredentialsError,
 };
 use crate::sources::SourceName;
 use crate::sources::catalog::{
@@ -353,6 +353,9 @@ impl SourceManager {
         let removed = self.populate_source_version_or_keep(workspace_name, stored.clone());
         let source_dir = self.layout.source_dir(workspace_name, source_name);
         let credential_set_id = CredentialSetId::for_source(source_name);
+        let credential_material = self
+            .credential_manager
+            .material_transaction(workspace_name, &credential_set_id)?;
         let previous = SourceRollbackState {
             source: stored,
             manifest_yaml: match removed.origin {
@@ -361,25 +364,35 @@ impl SourceManager {
                     self.layout.manifest_file(workspace_name, source_name),
                 )?),
             },
-            credential_material: self
-                .credential_manager
-                .snapshot_material(workspace_name, &credential_set_id)?,
+            credential_material: credential_material.snapshot_material()?,
         };
-        if let Err(error) = self
-            .credential_manager
-            .remove_material(workspace_name, &credential_set_id)
-        {
-            self.restore_source_rollback_state(workspace_name, source_name, Some(previous));
+        if let Err(error) = credential_material.remove_material() {
+            self.restore_source_rollback_state(
+                workspace_name,
+                source_name,
+                Some(previous),
+                &credential_material,
+            );
             return Err(error);
         }
         if source_dir.exists()
             && let Err(error) = std::fs::remove_dir_all(&source_dir)
         {
-            self.restore_source_rollback_state(workspace_name, source_name, Some(previous));
+            self.restore_source_rollback_state(
+                workspace_name,
+                source_name,
+                Some(previous),
+                &credential_material,
+            );
             return Err(error.into());
         }
         if let Err(error) = self.config_store.remove_source(workspace_name, source_name) {
-            self.restore_source_rollback_state(workspace_name, source_name, Some(previous));
+            self.restore_source_rollback_state(
+                workspace_name,
+                source_name,
+                Some(previous),
+                &credential_material,
+            );
             return Err(error);
         }
         cleanup_empty_parent(&self.layout.workspaces_root(), source_dir.parent());
@@ -406,15 +419,24 @@ impl SourceManager {
         request: PersistSourceRequest<'_>,
     ) -> Result<InstalledSource, AppError> {
         let source_name = request.candidate.name.clone();
-        let previous = self.load_source_rollback_state(workspace_name, &source_name)?;
+        let credential_set_id = CredentialSetId::for_source(&source_name);
+        let credential_material = self
+            .credential_manager
+            .material_transaction(workspace_name, &credential_set_id)?;
+        let previous =
+            self.load_source_rollback_state(workspace_name, &source_name, &credential_material)?;
         if let Err(error) =
             self.persist_manifest_artifact(workspace_name, &source_name, request.manifest_yaml)
         {
-            self.restore_source_rollback_state(workspace_name, &source_name, previous);
+            self.restore_source_rollback_state(
+                workspace_name,
+                &source_name,
+                previous,
+                &credential_material,
+            );
             return Err(error);
         }
 
-        let credential_set_id = CredentialSetId::for_source(&source_name);
         let ValidatedBindings {
             variables,
             secrets,
@@ -427,9 +449,7 @@ impl SourceManager {
             .filter(|input| input.kind == ManifestInputKind::Secret)
             .map(|input| input.key.clone())
             .collect::<BTreeSet<_>>();
-        let persisted_secret_keys = match self.credential_manager.update_material_or_empty_on_parse(
-            workspace_name,
-            &credential_set_id,
+        let persisted_secret_keys = match credential_material.update_material_or_empty_on_parse(
             |mut credential_material| {
                 credential_material.retain(|key, _| {
                     material_key_belongs_to_source_secret(key, &expected_secret_keys)
@@ -444,7 +464,12 @@ impl SourceManager {
         ) {
             Ok(secrets) => secrets,
             Err(error) => {
-                self.restore_source_rollback_state(workspace_name, &source_name, previous);
+                self.restore_source_rollback_state(
+                    workspace_name,
+                    &source_name,
+                    previous,
+                    &credential_material,
+                );
                 return Err(error);
             }
         };
@@ -464,7 +489,12 @@ impl SourceManager {
             .config_store
             .upsert_source(workspace_name, stored.clone())
         {
-            self.restore_source_rollback_state(workspace_name, &source_name, previous);
+            self.restore_source_rollback_state(
+                workspace_name,
+                &source_name,
+                previous,
+                &credential_material,
+            );
             return Err(error);
         }
         let mut resolved = stored;
@@ -649,16 +679,14 @@ impl SourceManager {
         &self,
         workspace_name: &WorkspaceName,
         source_name: &SourceName,
+        credential_material: &CredentialMaterialTransaction<'_>,
     ) -> Result<Option<SourceRollbackState>, AppError> {
         let source = match self.config_store.get_source(workspace_name, source_name) {
             Ok(source) => source,
             Err(AppError::SourceNotFound(_)) => return Ok(None),
             Err(error) => return Err(error),
         };
-        let credential_set_id = CredentialSetId::for_source(source_name);
-        let credential_material = self
-            .credential_manager
-            .snapshot_material(workspace_name, &credential_set_id)?;
+        let credential_material = credential_material.snapshot_material()?;
         Ok(Some(SourceRollbackState {
             manifest_yaml: match source.origin {
                 SourceOrigin::Bundled => None,
@@ -676,6 +704,7 @@ impl SourceManager {
         workspace_name: &WorkspaceName,
         source_name: &SourceName,
         previous: Option<SourceRollbackState>,
+        credential_material: &CredentialMaterialTransaction<'_>,
     ) {
         if let Some(previous) = previous {
             let manifest_path = self.layout.manifest_file(workspace_name, source_name);
@@ -697,12 +726,7 @@ impl SourceManager {
                 }
                 None => {}
             }
-            let credential_set_id = CredentialSetId::for_source(source_name);
-            if let Err(e) = self.credential_manager.restore_material(
-                workspace_name,
-                &credential_set_id,
-                &previous.credential_material,
-            ) {
+            if let Err(e) = credential_material.restore_material(&previous.credential_material) {
                 warn!("rollback: failed to restore source credential material: {e}");
             }
             if let Err(e) = self
@@ -718,11 +742,7 @@ impl SourceManager {
             {
                 warn!("rollback: failed to remove source directory: {e}");
             }
-            let credential_set_id = CredentialSetId::for_source(source_name);
-            if let Err(e) = self
-                .credential_manager
-                .remove_material(workspace_name, &credential_set_id)
-            {
+            if let Err(e) = credential_material.remove_material() {
                 warn!("rollback: failed to remove source credential material: {e}");
             }
         }
@@ -1026,6 +1046,9 @@ mod tests {
     use std::collections::BTreeMap;
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener as StdTcpListener;
+    use std::sync::mpsc as std_mpsc;
+    use std::thread;
+    use std::time::Duration;
 
     use tempfile::TempDir;
     use tokio::sync::mpsc;
@@ -1509,6 +1532,97 @@ tables:
                 .keys()
                 .any(|key| key.starts_with("__coral_oauth.QVBJX1RPS0VO.")),
             "manual secret replacement should clear stale OAuth metadata"
+        );
+    }
+
+    #[test]
+    fn source_rollback_snapshots_credentials_after_refresh_lock() {
+        let temp = TempDir::new().expect("temp dir");
+        let layout =
+            AppStateLayout::discover(Some(temp.path().join("coral-config"))).expect("layout");
+        layout.ensure().expect("ensure layout");
+        let config_store = ConfigStore::new(layout.clone());
+        let credential_store = CredentialStore::new(layout.clone());
+        let credential_manager = CredentialManager::new(credential_store.clone());
+        let manager = SourceManager::new(config_store, credential_manager.clone(), layout.clone());
+        let workspace_name = default_workspace();
+        let source_name = SourceName::parse("secured_messages").expect("source");
+        let credential_set_id = CredentialSetId::for_source(&source_name);
+        manager
+            .import_source(
+                &workspace_name,
+                &ImportSourceCommand {
+                    manifest_yaml: manifest_with_secret(),
+                    bindings: SourceBindings {
+                        variables: Vec::new(),
+                        secrets: vec![SourceBinding {
+                            key: "API_TOKEN".to_string(),
+                            value: "old-token".to_string(),
+                        }],
+                    },
+                },
+            )
+            .expect("install source");
+        let refresh_lock = credential_store
+            .credential_refresh_lock(&workspace_name, &credential_set_id)
+            .expect("hold refresh lock");
+        let config_temp_path = layout
+            .config_file()
+            .with_file_name(format!("config.toml.tmp.{}", std::process::id()));
+        std::fs::create_dir_all(&config_temp_path).expect("block config save temp path");
+        let (started_tx, started_rx) = std_mpsc::channel();
+        let import_manager = manager.clone();
+        let import_workspace = workspace_name.clone();
+        let import_handle = thread::spawn(move || {
+            started_tx.send(()).expect("signal import start");
+            import_manager.import_source(
+                &import_workspace,
+                &ImportSourceCommand {
+                    manifest_yaml: manifest_with_secret(),
+                    bindings: SourceBindings {
+                        variables: Vec::new(),
+                        secrets: vec![SourceBinding {
+                            key: "API_TOKEN".to_string(),
+                            value: "manual-token".to_string(),
+                        }],
+                    },
+                },
+            )
+        });
+        started_rx.recv().expect("wait for import thread");
+        thread::sleep(Duration::from_millis(50));
+        credential_store
+            .replace_material(
+                &workspace_name,
+                &credential_set_id,
+                &BTreeMap::from([
+                    ("API_TOKEN".to_string(), "refreshed-token".to_string()),
+                    (
+                        "__coral_oauth.QVBJX1RPS0VO.refresh_token".to_string(),
+                        "refreshed-refresh-token".to_string(),
+                    ),
+                ]),
+            )
+            .expect("simulate persisted refresh while lock is held");
+        drop(refresh_lock);
+        import_handle
+            .join()
+            .expect("import thread")
+            .expect_err("blocked config save should fail import");
+        drop(std::fs::remove_dir_all(&config_temp_path));
+
+        let material = credential_manager
+            .read_material(&workspace_name, &credential_set_id)
+            .expect("read material");
+        assert_eq!(
+            material.get("API_TOKEN").map(String::as_str),
+            Some("refreshed-token")
+        );
+        assert_eq!(
+            material
+                .get("__coral_oauth.QVBJX1RPS0VO.refresh_token")
+                .map(String::as_str),
+            Some("refreshed-refresh-token")
         );
     }
 
