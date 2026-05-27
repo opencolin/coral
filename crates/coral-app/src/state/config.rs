@@ -83,6 +83,10 @@ impl From<&InstalledSource> for PersistedInstalledSource {
 pub(crate) struct SourceCatalog(BTreeMap<WorkspaceName, BTreeMap<SourceName, InstalledSource>>);
 
 impl SourceCatalog {
+    pub(crate) fn workspace_names(&self) -> Vec<WorkspaceName> {
+        self.0.keys().cloned().collect()
+    }
+
     pub(crate) fn workspace_sources(&self, workspace_name: &WorkspaceName) -> Vec<InstalledSource> {
         self.0
             .get(workspace_name)
@@ -463,6 +467,19 @@ origin = "bundled"
         assert_eq!(stored.version.as_deref(), Some("2.0.0"));
         assert_eq!(stored.origin, SourceOrigin::Imported);
         assert_eq!(catalog.workspace_sources(&workspace_name).len(), 1);
+    }
+
+    #[test]
+    fn catalog_lists_workspace_names() {
+        let default_workspace = default_workspace();
+        let other_workspace_name = WorkspaceName::parse("other").expect("workspace");
+        let mut catalog = SourceCatalog::default();
+        catalog.upsert_source(&default_workspace, installed_source("github"));
+        catalog.upsert_source(&other_workspace_name, installed_source("slack"));
+
+        let names = catalog.workspace_names();
+
+        assert_eq!(names, vec![default_workspace, other_workspace_name]);
     }
 
     #[test]

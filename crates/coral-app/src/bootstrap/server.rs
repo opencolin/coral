@@ -47,7 +47,7 @@ use crate::feedback::publisher::{
 use crate::feedback::service::FeedbackService;
 use crate::query::manager::QueryManager;
 use crate::query::service::QueryService;
-use crate::search::service::SearchService;
+use crate::search::service::{SearchService, refresh_catalog_search_indexes};
 use crate::sources::manager::SourceManager;
 use crate::sources::service::SourceService;
 use crate::state::{AppStateLayout, ConfigStore};
@@ -280,12 +280,13 @@ impl ServerBuilder {
             .with_http_body_capture_max_bytes(http_body_capture_max_bytes);
 
         let query_manager = QueryManager::new(
-            config_store,
+            config_store.clone(),
             credential_manager,
             query_runtime_context,
-            layout,
+            layout.clone(),
             self.config.engine_extensions_providers,
         );
+        refresh_catalog_search_indexes(&query_manager, &layout, &config_store).await;
         let trace_service = if telemetry_config.trace_history.enabled {
             installed_trace_store.map(|store| TraceService::new(store.dir, store.retention))
         } else {
@@ -296,6 +297,7 @@ impl ServerBuilder {
             query_manager,
             feedback_manager,
             trace_service,
+            layout,
             self.config.mode,
         )
         .await
@@ -377,11 +379,12 @@ async fn start_server(
     query_manager: QueryManager,
     feedback_manager: FeedbackManager,
     trace_service: Option<TraceService>,
+    layout: AppStateLayout,
     mode: ServerMode,
 ) -> Result<RunningServer, AppError> {
     let source_service = SourceService::new(source_manager, query_manager.clone());
     let catalog_service = CatalogService::new(query_manager.clone());
-    let search_service = SearchService::new(query_manager.clone());
+    let search_service = SearchService::new(query_manager.clone(), layout);
     let query_service = QueryService::new(query_manager);
     let feedback_service = FeedbackService::new(feedback_manager);
     let mut routes = Routes::default()
@@ -720,7 +723,7 @@ enabled = false
             config_store,
             credential_manager,
             QueryRuntimeContext::default(),
-            layout,
+            layout.clone(),
             vec![Arc::new(NoopEngineExtensionsProvider)],
         );
         let trace_service =
@@ -730,6 +733,7 @@ enabled = false
             query_manager,
             feedback_manager,
             Some(trace_service),
+            layout,
             ServerMode::NativeGrpc,
         )
         .await
@@ -1101,7 +1105,7 @@ tables:
                 home_dir: Some(fake_home.clone()),
                 ..QueryRuntimeContext::default()
             },
-            layout,
+            layout.clone(),
             vec![Arc::new(NoopEngineExtensionsProvider)],
         );
         let running = start_server(
@@ -1109,6 +1113,7 @@ tables:
             query_manager,
             feedback_manager,
             None,
+            layout,
             ServerMode::NativeGrpc,
         )
         .await
@@ -1200,7 +1205,7 @@ tables:
             config_store,
             credential_manager,
             QueryRuntimeContext::default(),
-            layout,
+            layout.clone(),
             vec![Arc::new(NoopEngineExtensionsProvider)],
         );
         let running = start_server(
@@ -1208,6 +1213,7 @@ tables:
             query_manager,
             feedback_manager,
             None,
+            layout,
             ServerMode::NativeGrpc,
         )
         .await
@@ -1299,7 +1305,7 @@ tables:
             config_store,
             credential_manager,
             QueryRuntimeContext::default(),
-            layout,
+            layout.clone(),
             vec![Arc::new(NoopEngineExtensionsProvider)],
         );
         let running = start_server(
@@ -1307,6 +1313,7 @@ tables:
             query_manager,
             feedback_manager,
             None,
+            layout,
             ServerMode::NativeGrpc,
         )
         .await

@@ -45,6 +45,16 @@ async fn search_returns_typed_metadata_and_native_search_results() {
         SearchProviderState::NotEnabled,
     );
     assert!(!response.truncation.expect("truncation").truncated);
+    assert!(
+        harness
+            .config_dir()
+            .join("workspaces")
+            .join("default")
+            .join("search")
+            .join("search.sqlite")
+            .exists(),
+        "search should create the workspace SQLite search index"
+    );
     assert!(response.results.iter().any(|result| result.r#type
         == SearchResultType::NativeSearchPath as i32
         && matches!(
